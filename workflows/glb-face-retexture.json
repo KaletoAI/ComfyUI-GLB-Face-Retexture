@@ -287,6 +287,15 @@
           },
           "link": null,
           "shape": 7
+        },
+        {
+          "name": "feather_outward",
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "feather_outward"
+          },
+          "link": null,
+          "shape": 7
         }
       ],
       "outputs": [
@@ -336,6 +345,7 @@
         1,
         0,
         true,
+        true,
         true
       ],
       "widgets_values_named": {
@@ -348,7 +358,8 @@
         "brightness": 1,
         "skin_recolor": 0,
         "seam_blend": true,
-        "cover_folds": true
+        "cover_folds": true,
+        "feather_outward": true
       },
       "color": "#233",
       "bgcolor": "#344"

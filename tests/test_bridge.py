@@ -127,6 +127,7 @@ class BridgeTests(unittest.TestCase):
             Image.fromarray(np.array([[0, 128, 255]], dtype=np.uint8)).save(arguments["--projection-mask-png"])
             self.assertEqual(arguments["--cover-folds"], "true")
             Image.fromarray(np.array([[255, 0, 128, 128]], dtype=np.uint8)).save(arguments["--coverage-mask-png"])
+            self.assertEqual(arguments["--feather-outward"], "true")
             return 0, "", ""
         result = self.run_node(worker)
         glb, comparison, proof, mask, coverage = result["result"]
@@ -142,10 +143,12 @@ class BridgeTests(unittest.TestCase):
 
     def test_optional_controls_forwarded_and_workflow_order(self):
         schema = self.bridge.GLBFaceRetexture.INPUT_TYPES()
-        controls = dict(light_balance=.5, tone_match=.75, brightness=.9, skin_recolor=.6, seam_blend=False, cover_folds=False)
+        controls = dict(light_balance=.5, tone_match=.75, brightness=.9, skin_recolor=.6, seam_blend=False,
+                        cover_folds=False, feather_outward=False)
         self.assertEqual(list(schema["optional"]), list(controls))
         self.assertIs(schema["optional"]["seam_blend"][1]["default"], True)
         self.assertIs(schema["optional"]["cover_folds"][1]["default"], True)
+        self.assertIs(schema["optional"]["feather_outward"][1]["default"], True)
         def worker(command, **kwargs):
             arguments = worker_arguments(command)
             for name, value in controls.items():
