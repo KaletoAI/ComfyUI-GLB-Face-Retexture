@@ -37,6 +37,7 @@ def argument_parser():
     parser.add_argument("--projection-mask-png", type=Path)
     parser.add_argument("--cover-folds", choices=("true", "false"), default="true")
     parser.add_argument("--coverage-mask-png", type=Path)
+    parser.add_argument("--feather-outward", choices=("true", "false"), default="true")
     return parser
 
 
@@ -86,6 +87,7 @@ def main():
             projection_mask_png=arguments.projection_mask_png,
             cover_folds=arguments.cover_folds == "true",
             coverage_mask_png=arguments.coverage_mask_png,
+            feather_outward=arguments.feather_outward == "true",
         )
     except ImportError as exc:
         print(f"GLBFaceRetexture CPU dependency unavailable in {sys.executable}: {exc}.\nRun: {repair}", file=sys.stderr)

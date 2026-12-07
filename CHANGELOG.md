@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.9.0 — 2026-12-06
+
+Outward mask feather so eyes, brows and temples stay fully covered at wide feather widths.
+
+- **`feather_outward`** (new optional input, default on; worker `--feather-outward`). Previously the face-oval weight was 0 on the MediaPipe `FACE_OVAL` boundary and reached 1 only `feather` eye spans inside it. On a job with `feather` 0.5, coverage at brow tails, outer eye corners and temples was only 0.33–0.53 (50–67 % of the old mesh texture still visible), so the mesh's old brow ends, eye shadows and temple UV seams showed through. Now the oval weight is 1 inside the face oval (where semantics report skin) and fades to 0 over `feather` eye spans beyond it. Because an outward ramp can reach past the head silhouette of a reference photo whose dark rim the segmenter still scores as skin (skin ≈ 0.93), the weight also fades to 0 within 0.1 eye spans of any non-skin pixel (`semantic < 0.5`), except within 0.25 eye spans of the eye, brow and lip hulls (`FEATURES`).
+- `extras.glb_face_retexture` in the output GLB and the semantic blocks in the proof record `feather_outward` (plus `silhouette_margin_eye_fraction` and `feature_reach_eye_fraction` when enabled).
+- `feather_outward` off gives the 1.8.0 face atlas and comparison byte for byte; the GLB and proof only gain the new `feather_outward` fields and version.
+- 8 new tests: inward byte-exact formula, outward interior and ramp, silhouette guard, feature-zone exemption, zero-feather step, semantic report and bool check, worker CLI option, version.
+
 ## 1.8.0 — 2026-11-16
 
 Brows and lids that the front view misses, and a coverage mask for downstream tools.

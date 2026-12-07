@@ -58,6 +58,7 @@ class GLBFaceRetexture:
                 "skin_recolor": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Recolours the mesh's own skin (face, neck, arms, hands — every skin-coloured texel of the original texture) toward the photo's skin tone, for meshes whose generator shifted the skin colour. Clothes and hair are left alone. 0 = off."}),
                 "seam_blend": ("BOOLEAN", {"default": True, "tooltip": "Blends the colour of the projected face into the surrounding mesh skin along the projection edge (low frequencies only, in a narrow band; eyes, brows and lips untouched). Off = the colour transition of 1.4.x, byte-identical, for comparison."}),
                 "cover_folds": ("BOOLEAN", {"default": True, "tooltip": "Also paints eye and brow texels the straight front view misses: mesh paint the segmenter takes for hair (a dark painted brow block, lash flaps) and fold undersides up to a few millimetres behind the visible surface, seen from slightly below. Off = the face texture of 1.7.x."}),
+                "feather_outward": ("BOOLEAN", {"default": True, "tooltip": "Puts the soft edge outside the face oval: inside it the photo covers fully (eyes, brows, temples), the feather fades out beyond the oval and stops short of the photo's silhouette, hair and background. Off = the inward feather of 1.8.x."}),
             }
         }
 
@@ -73,7 +74,7 @@ class GLBFaceRetexture:
     DESCRIPTION = "Project a matching photo onto only the visible face texture; preserve the source GLB geometry and original assets. CPU worker runs in a separate process."
 
     def retexture(self, source_glb, reference_image, strength, feather, render_resolution, yaw, light_balance=0.0, tone_match=0.0, brightness=1.0, skin_recolor=0.0, seam_blend=True,
-                  cover_folds=True):
+                  cover_folds=True, feather_outward=True):
         _source_path(source_glb, None)
         if reference_image.ndim != 4 or reference_image.shape[0] != 1 or reference_image.shape[-1] != 3:
             raise ValueError("GLBFaceRetexture requires exactly one RGB reference image, not an image batch.")
@@ -81,10 +82,11 @@ class GLBFaceRetexture:
         with _workspace(work_dir) as keep:
             return self._retexture(python, repair, model_dir, work_dir, keep, source_glb, reference_image, strength,
                                    feather, render_resolution, yaw, light_balance, tone_match, brightness,
-                                   skin_recolor, seam_blend, cover_folds)
+                                   skin_recolor, seam_blend, cover_folds, feather_outward)
 
     def _retexture(self, python, repair, model_dir, work_dir, keep, source_glb, reference_image, strength, feather,
-                   render_resolution, yaw, light_balance, tone_match, brightness, skin_recolor, seam_blend, cover_folds):
+                   render_resolution, yaw, light_balance, tone_match, brightness, skin_recolor, seam_blend, cover_folds,
+                   feather_outward=True):
         source_path = _source_path(source_glb, work_dir)
 
         reference_path = work_dir / "reference.png"
@@ -106,6 +108,7 @@ class GLBFaceRetexture:
             f"--skin-recolor={skin_recolor}",
             "--seam-blend", "true" if seam_blend else "false", "--projection-mask-png", str(mask_path),
             "--cover-folds", "true" if cover_folds else "false", "--coverage-mask-png", str(coverage_path),
+            "--feather-outward", "true" if feather_outward else "false",
         ]
         _run(command, python, repair, work_dir, (output_path, comparison_path, proof_path, mask_path, coverage_path))
         proof_text = json.dumps(json.loads(proof_path.read_text(encoding="utf-8")), ensure_ascii=False, indent=2)

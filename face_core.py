@@ -21,7 +21,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 from scipy.ndimage import distance_transform_edt, map_coordinates, gaussian_filter, zoom
 
-VERSION = '1.8.0'
+VERSION = '1.9.0'
 MAX_TEXTURE_SIDE = 8192
 MAX_TEXTURE_PIXELS = 8192 * 8192
 # Fold cover, in eye spans of the render: the band around the source's own eye
@@ -32,6 +32,11 @@ COVER_BAND, COVER_DEPTH = .15, .05
 # within this many eye spans of them is mesh paint (a painted brow block, a lash
 # flap), not hair: it does not veto the projection. A fringe reaches farther.
 VETO_REACH = .25
+# Outward feather, in eye spans: clearance kept from non-skin (photo border,
+# background, hair); eyes, brows and lips within FEATURE_REACH do not count as
+# non-skin.
+SILHOUETTE_MARGIN = .1
+FEATURE_REACH = .25
 # Coverage mask bytes: written by the projection, face area not written, elsewhere.
 COVER_WRITTEN, COVER_MISSED, COVER_OUTSIDE = 255, 0, 128
 
@@ -639,7 +644,38 @@ def release_feature_veto(semantic, landmarks):
     return binary_dilation(isolated[labels], iterations=2).astype(np.float32), int(isolated.sum())
 
 
-def semantic_face_mask(segmenter, mp, rgb, landmarks, box, feather, release_features=False):
+def face_oval_weight(inside, semantic, landmarks, span, feather, outward):
+    """Oval part of the projection weight (0..1) for every pixel.
+
+    With `outward` false, weight is 0 on the face-oval boundary and rises to 1
+    at `feather` eye spans inside it. With `outward` true, weight is 1 inside
+    the oval and fades to 0 over `feather` eye spans beyond it, while keeping
+    `SILHOUETTE_MARGIN` eye spans clear of non-skin pixels outside the eye,
+    brow and lip zone (`FEATURE_REACH`).
+    """
+    border = max(1, feather*span)
+    if not outward:
+        return np.clip(distance_transform_edt(inside)/border, 0, 1)
+    inside = np.asarray(inside, dtype=bool)
+    if not inside.any():
+        return np.zeros(inside.shape, dtype=np.float64)
+    height, width = inside.shape
+    ramp = np.clip(1-distance_transform_edt(~inside)/border, 0, 1)
+    features = Image.new('L', (width, height))
+    draw = ImageDraw.Draw(features)
+    for ids in FEATURES.values():
+        draw.polygon(_hull(landmarks[list(ids), :2]*[width, height]), fill=255)
+    feature_bg = np.asarray(features) == 0
+    near_features = (distance_transform_edt(feature_bg) < FEATURE_REACH*span
+                     if not feature_bg.all() else np.zeros(inside.shape, dtype=bool))
+    blocked = (semantic < .5) & ~near_features
+    if not np.any(blocked):
+        return ramp
+    guard = np.clip(distance_transform_edt(~blocked)/max(1., SILHOUETTE_MARGIN*span), 0, 1)
+    return ramp*guard
+
+
+def semantic_face_mask(segmenter, mp, rgb, landmarks, box, feather, release_features=False, outward=False):
     """Projection weight of every pixel: face oval x skin, not hair.
 
     `release_features` (the source render only) lifts the veto of mesh paint on
@@ -660,9 +696,8 @@ def semantic_face_mask(segmenter, mp, rgb, landmarks, box, feather, release_feat
     ImageDraw.Draw(oval).polygon([tuple(p) for p in polygon], fill=255)
     inside = np.asarray(oval) > 0
     span = np.linalg.norm((landmarks[263, :2]-landmarks[33, :2])*[width, height])
-    border = max(1, feather*span)
-    oval_weight = np.clip(distance_transform_edt(inside)/border, 0, 1)
     semantic = np.clip((skin-.35)/.4, 0, 1) * np.clip((.35-hair)/.25, 0, 1)
+    oval_weight = face_oval_weight(inside, semantic, landmarks, span, feather, outward)
     released = None
     if release_features:
         released, blobs = release_feature_veto(semantic, landmarks)
@@ -672,7 +707,11 @@ def semantic_face_mask(segmenter, mp, rgb, landmarks, box, feather, release_feat
     if (mask > .25).sum() < 16:
         raise FaceTextureError('Face semantics contain no usable skin region')
     report = {'skin_classes': [2, 3], 'hair_class': 1, 'face_oval_landmarks': list(FACE_OVAL),
-              'usable_face_pixels': int((mask > .25).sum()), 'feather_eye_fraction': float(feather)}
+              'usable_face_pixels': int((mask > .25).sum()), 'feather_eye_fraction': float(feather),
+              'feather_outward': bool(outward)}
+    if outward:
+        report['silhouette_margin_eye_fraction'] = SILHOUETTE_MARGIN
+        report['feature_reach_eye_fraction'] = FEATURE_REACH
     if released is not None:
         report['released_feature_veto'] = {'blobs': blobs, 'pixels': int(((released > 0) & (semantic < .5)).sum()),
                                            'reach_eye_fraction': VETO_REACH}
@@ -1595,19 +1634,23 @@ def run_retexture(source_glb: Path, reference_image: Path, output_glb: Path,
                   render_resolution: int = 768, yaw: float = 0.0,
                   light_balance: float = 0.0, tone_match: float = 0.0, brightness: float = 1.0, skin_recolor: float = 0.0,
                   seam_blend: bool = True, projection_mask_png: Path | None = None,
-                  cover_folds: bool = True, coverage_mask_png: Path | None = None) -> dict:
+                  cover_folds: bool = True, coverage_mask_png: Path | None = None,
+                  feather_outward: bool = True) -> dict:
     """Observe, register, paint and append a private face texture; never deform.
 
     `projection_mask_png`, if given, receives the per-texel blend amount of the
     face atlas as 8-bit greyscale (255 = projected, 0 = original texel).
     `cover_folds` lifts the segmenter's veto from mesh paint on the eyes and
     brows and paints hidden texels near the surface there (fold undersides).
+    `feather_outward` places the soft oval ramp outside the face oval, keeping
+    `SILHOUETTE_MARGIN` eye spans clear of non-skin outside the feature zone;
+    false uses the inward ramp of 1.8.0.
     The output GLB carries the coverage mask (COVER_*) as an unused image and
     the node version in `extras.glb_face_retexture`; `coverage_mask_png`, if
     given, receives the same mask.
     """
-    if not isinstance(seam_blend, bool) or not isinstance(cover_folds, bool):
-        raise FaceTextureError('seam_blend and cover_folds must be true or false')
+    if not isinstance(seam_blend, bool) or not isinstance(cover_folds, bool) or not isinstance(feather_outward, bool):
+        raise FaceTextureError('seam_blend, cover_folds and feather_outward must be true or false')
     _validate_photo_controls(light_balance, tone_match, brightness)
     if not np.isfinite(skin_recolor) or not 0 <= skin_recolor <= 1:
         raise FaceTextureError('skin_recolor must be finite and in [0,1]')
@@ -1651,8 +1694,9 @@ def run_retexture(source_glb: Path, reference_image: Path, output_glb: Path,
                                                    output_confidence_masks=True, output_category_mask=False)
     with vision.ImageSegmenter.create_from_options(segment_options) as segmenter:
         source_mask, source_skin, source_semantics = semantic_face_mask(segmenter, mp, before['rgb'], source_lm, source_box, feather,
-                                                                        release_features=cover_folds)
-        photo_mask, _, photo_semantics = semantic_face_mask(segmenter, mp, photo, photo_lm, photo_box, feather)
+                                                                        release_features=cover_folds, outward=feather_outward)
+        photo_mask, _, photo_semantics = semantic_face_mask(segmenter, mp, photo, photo_lm, photo_box, feather,
+                                                            outward=feather_outward)
         if skin_recolor:
             full_skin, full_hair = semantic_skin(segmenter, mp, full_render['rgb'])
             full_skin = _resize(full_skin, render_resolution, render_resolution, True)
@@ -1707,7 +1751,7 @@ def run_retexture(source_glb: Path, reference_image: Path, output_glb: Path,
     feature_texels = np.zeros(texel_mask.shape, dtype=bool)
     feature_texels[painted['texels']] = _sample(distance, painted['screen'], order=0) < .15
     output = partition_glb(source, selected, atlas_png, body_atlas_png=body_atlas_png, coverage_png=coverage_png,
-                           meta={'version': VERSION, 'cover_folds': cover_folds,
+                           meta={'version': VERSION, 'cover_folds': cover_folds, 'feather_outward': feather_outward,
                                  'coverage_mask': {k: v for k, v in coverage_report.items() if k != 'face_area'}})
     doc, binary = parse_glb(output)
     original_doc = source['gltf']
