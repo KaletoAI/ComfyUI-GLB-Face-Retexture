@@ -50,13 +50,14 @@ class SeamFieldTests(unittest.TestCase):
         np.testing.assert_allclose(field[80, 18], expected, atol=.03)
         self.assertGreater(report['edge_pixels'], 0)
 
-    def test_interior_and_features_are_untouched(self):
+    def test_interior_is_untouched_and_features_get_no_halo(self):
         field, _ = self.field()
         # 40 px inside the edge, beyond feather + band.
         np.testing.assert_array_equal(field[56:104, 56:104], 0)
-        # Lips sit 6 px inside the top edge, where the band is otherwise full.
-        np.testing.assert_array_equal(field[22, 80], 0)
+        # Lips sit 6 px inside the top edge: they and the skin around them take the
+        # same smooth gain as the rest of the band; sparing them left a halo.
         self.assertGreater(np.abs(field[22, 40]).min(), .1)
+        np.testing.assert_allclose(field[22, 60:101], np.broadcast_to(field[22, 40], (41, 3)), atol=.03)
 
     def test_no_correction_without_outside_skin(self):
         skin = np.ones((160, 160), dtype=np.float32)

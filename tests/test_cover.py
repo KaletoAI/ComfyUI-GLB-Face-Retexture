@@ -72,6 +72,19 @@ class FoldCoverTests(unittest.TestCase):
             np.testing.assert_array_equal(atlas[BACK_TEXEL][:3], ORIGINAL)
             self.assertEqual(report['hidden_texture_pixels_painted'], 0)
 
+    def test_depth_window_can_vary_over_the_render(self):
+        """The nose underside reaches deeper than the eye folds."""
+        deep = np.full((64, 64), .1)
+        shallow = np.full((64, 64), .01)
+        self.assertGreater(self.paint(.05, (True, deep))[1]['hidden_texture_pixels_painted'], 0)
+        self.assertEqual(self.paint(.05, (True, shallow))[1]['hidden_texture_pixels_painted'], 0)
+        with tempfile.TemporaryDirectory() as directory:
+            source = two_layers(Path(directory)/'source.glb', .05)
+        rendered = core.render_albedo(source, core.make_view(source['positions'], 64, 0))
+        for window, expected in ((deep, [True, True]), (shallow, [True, False])):
+            chosen = core.cover_triangles(source, rendered, np.ones((64, 64)), np.ones((64, 64), dtype=bool), window)
+            self.assertEqual(chosen.tolist(), expected)
+
     def test_cover_leaves_the_visible_painting_unchanged(self):
         plain, _, plain_mask, _, _ = self.paint(.05, None)
         covered, _, covered_mask, _, _ = self.paint(.05, (True, .1))
