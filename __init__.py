@@ -58,7 +58,7 @@ class GLBFaceRetexture:
                 "skin_recolor": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Recolours the mesh's own skin (face, neck, arms, hands — every skin-coloured texel of the original texture) toward the photo's skin tone, for meshes whose generator shifted the skin colour. Clothes and hair are left alone. 0 = off."}),
                 "seam_blend": ("BOOLEAN", {"default": True, "tooltip": "Blends the colour of the projected face into the surrounding mesh skin along the projection edge (low frequencies only, in a narrow band; eyes, brows and lips untouched). Off = the colour transition of 1.4.x, byte-identical, for comparison."}),
                 "cover_folds": ("BOOLEAN", {"default": True, "tooltip": "Also paints eye and brow texels the straight front view misses: mesh paint the segmenter takes for hair (a dark painted brow block, lash flaps) and fold undersides up to a few millimetres behind the visible surface, seen from slightly below. Off = the face texture of 1.7.x."}),
-                "feather_outward": ("BOOLEAN", {"default": True, "tooltip": "Puts the soft edge outside the face oval: inside it the photo covers fully (eyes, brows, temples), the feather fades out beyond the oval and stops short of the photo's silhouette, hair and background. Off = the inward feather of 1.8.x."}),
+                "feather_outward": ("BOOLEAN", {"default": True, "tooltip": "Covers the face fully up to the brow tails and eye corners. The feather fades out above the forehead; at the temples, ears and jaw the photo ends at the face oval, so its ears and neck never reach the mesh. Stops short of hair and background. Off = the inward feather of 1.8.x."}),
             }
         }
 

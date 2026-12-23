@@ -21,7 +21,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 from scipy.ndimage import distance_transform_edt, map_coordinates, gaussian_filter, zoom
 
-VERSION = '1.9.0'
+VERSION = '1.10.0'
 MAX_TEXTURE_SIDE = 8192
 MAX_TEXTURE_PIXELS = 8192 * 8192
 # Fold cover, in eye spans of the render: the band around the source's own eye
@@ -37,12 +37,27 @@ VETO_REACH = .25
 # non-skin.
 SILHOUETTE_MARGIN = .1
 FEATURE_REACH = .25
+# The outward feather needs skin that continues beyond the oval. That holds only
+# across the forehead; from the temples down the oval is the root of the ears and
+# the jaw edge, with ear and neck behind it. There the ramp lies this many eye
+# spans inside the oval (brow tails and outer eye corners stay clear of it).
+CONTOUR_INSET = .12
+# Below this share of skin in the face oval of the source render, the segmenter
+# did not recognise a painted face at all; then only hair vetoes the projection.
+MIN_SOURCE_SKIN = .5
+# Light balance: relative dimming at which a highlight takes the full skin colour.
+HIGHLIGHT_DIMMING = .2
+# Light balance reaches full strength at this projection weight.
+BALANCE_MASK_FLOOR = .05
 # Coverage mask bytes: written by the projection, face area not written, elsewhere.
 COVER_WRITTEN, COVER_MISSED, COVER_OUTSIDE = 255, 0, 128
 
 FACE_OVAL = (10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288,
              397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136,
              172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109)
+FOREHEAD_ARC = (21, 54, 103, 67, 109, 10, 338, 297, 332, 284, 251)
+CONTOUR_ARC = (251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152,
+               148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21)
 STABLE = (33, 133, 362, 263, 168, 1, 61, 291, 152)
 # Eyes with brows and the outer lip contour: the seam blend never touches them.
 FEATURES = {
@@ -648,10 +663,12 @@ def face_oval_weight(inside, semantic, landmarks, span, feather, outward):
     """Oval part of the projection weight (0..1) for every pixel.
 
     With `outward` false, weight is 0 on the face-oval boundary and rises to 1
-    at `feather` eye spans inside it. With `outward` true, weight is 1 inside
-    the oval and fades to 0 over `feather` eye spans beyond it, while keeping
-    `SILHOUETTE_MARGIN` eye spans clear of non-skin pixels outside the eye,
-    brow and lip zone (`FEATURE_REACH`).
+    at `feather` eye spans inside it. With `outward` true, weight fades to 0
+    over `feather` eye spans beyond the forehead edge of the oval. Along the
+    temples, ears and jaw it is 0 from the oval outward (ears and neck are skin
+    to the segmenter, but not face) and 1 from `CONTOUR_INSET` eye spans inside.
+    It keeps `SILHOUETTE_MARGIN` eye spans clear of non-skin pixels outside the
+    eye, brow and lip zone (`FEATURE_REACH`).
     """
     border = max(1, feather*span)
     if not outward:
@@ -661,6 +678,14 @@ def face_oval_weight(inside, semantic, landmarks, span, feather, outward):
         return np.zeros(inside.shape, dtype=np.float64)
     height, width = inside.shape
     ramp = np.clip(1-distance_transform_edt(~inside)/border, 0, 1)
+    def arc_distance(ids):
+        line = Image.new('L', (width, height), 255)
+        ImageDraw.Draw(line).line([tuple(p) for p in landmarks[list(ids), :2]*[width, height]], fill=0)
+        # A photo cropped at the forehead has no pixel of that arc.
+        return distance_transform_edt(np.asarray(line)) if not np.asarray(line).all() else np.full(inside.shape, np.inf)
+    behind = ~inside & (arc_distance(CONTOUR_ARC) <= arc_distance(FOREHEAD_ARC))
+    if behind.any():
+        ramp = ramp*np.clip(distance_transform_edt(~behind)/max(1., CONTOUR_INSET*span), 0, 1)
     features = Image.new('L', (width, height))
     draw = ImageDraw.Draw(features)
     for ids in FEATURES.values():
@@ -675,12 +700,14 @@ def face_oval_weight(inside, semantic, landmarks, span, feather, outward):
     return ramp*guard
 
 
-def semantic_face_mask(segmenter, mp, rgb, landmarks, box, feather, release_features=False, outward=False):
+def semantic_face_mask(segmenter, mp, rgb, landmarks, box, feather, release_features=False, outward=False, surface=None):
     """Projection weight of every pixel: face oval x skin, not hair.
 
     `release_features` (the source render only) lifts the veto of mesh paint on
     the eyes and brows (`release_feature_veto`); the returned semantics stay the
-    segmenter's, since that paint is not skin.
+    segmenter's, since that paint is not skin. `surface` (the source render
+    only: pixels with mesh) replaces the skin score inside the oval when the
+    segmenter recognises less than `MIN_SOURCE_SKIN` of it; hair still vetoes.
     """
     height, width = rgb.shape[:2]
     skin, hair = semantic_skin(segmenter, mp, rgb)
@@ -696,7 +723,14 @@ def semantic_face_mask(segmenter, mp, rgb, landmarks, box, feather, release_feat
     ImageDraw.Draw(oval).polygon([tuple(p) for p in polygon], fill=255)
     inside = np.asarray(oval) > 0
     span = np.linalg.norm((landmarks[263, :2]-landmarks[33, :2])*[width, height])
-    semantic = np.clip((skin-.35)/.4, 0, 1) * np.clip((.35-hair)/.25, 0, 1)
+    not_hair = np.clip((.35-hair)/.25, 0, 1)
+    semantic = np.clip((skin-.35)/.4, 0, 1) * not_hair
+    skin_share = float((semantic[inside] > .5).mean()) if inside.any() else 0.
+    unrecognised = surface is not None and skin_share < MIN_SOURCE_SKIN
+    if unrecognised:
+        # Flat painted skin is no "skin" to the segmenter and would leave the
+        # projection in patches. The landmarks found the face; the oval is it.
+        semantic = np.where(inside & surface, not_hair, semantic)
     oval_weight = face_oval_weight(inside, semantic, landmarks, span, feather, outward)
     released = None
     if release_features:
@@ -709,7 +743,11 @@ def semantic_face_mask(segmenter, mp, rgb, landmarks, box, feather, release_feat
     report = {'skin_classes': [2, 3], 'hair_class': 1, 'face_oval_landmarks': list(FACE_OVAL),
               'usable_face_pixels': int((mask > .25).sum()), 'feather_eye_fraction': float(feather),
               'feather_outward': bool(outward)}
+    report['skin_share_of_oval'] = skin_share
+    if surface is not None:
+        report['skin_not_recognised'] = unrecognised
     if outward:
+        report['contour_inset_eye_fraction'] = CONTOUR_INSET
         report['silhouette_margin_eye_fraction'] = SILHOUETTE_MARGIN
         report['feature_reach_eye_fraction'] = FEATURE_REACH
     if released is not None:
@@ -855,7 +893,24 @@ def adjust_photo(photo, photo_mask, photo_lm, light_balance=0., tone_match=0., b
             current = low if _ == 0 else lowpass(linear*gain[..., None])
             gain = (gain*reference/np.maximum(current, 1e-6)).clip(.5, 2).astype(np.float32)
         gain = gaussian_filter(gain, 1).clip(.5, 2)
-        gain = (1 + (gain**light_balance-1)*photo_mask).astype(np.float32)
+        # A broad highlight is pale: it adds the lamp's white to the skin. Dimmed
+        # by luminance alone it turns grey, so where the gain darkens, the broad
+        # colour also returns to the median skin colour (at equal luminance).
+        luminance = np.array([.2126, .7152, .0722], dtype=np.float32)
+        small_mass = np.maximum(gaussian_filter(weights, sigma), 1e-6)
+        coordinates = [yy*(weights.shape[0]-1)/max(height-1, 1), xx*(weights.shape[1]-1)/max(width-1, 1)]
+        broad = np.stack([map_coordinates(gaussian_filter(zoom(linear[..., c]*region, scale, order=1), sigma)/small_mass,
+                                          coordinates, order=1, mode='nearest') for c in range(3)], axis=-1)
+        chroma = np.maximum(broad, 1e-6)/np.maximum(broad @ luminance, 1e-6)[..., None]
+        skin_chroma = np.median(linear[region], axis=0)
+        skin_chroma = np.maximum(skin_chroma, 1e-6)/max(float(skin_chroma @ luminance), 1e-6)
+        dimmed = _smoothstep((1-gain)/HIGHLIGHT_DIMMING)[..., None]
+        # Full strength across the soft mask edge, not faded with it: a photo that
+        # returns to its own light there shows a step, and the seam blend measures
+        # the colour step on exactly those pixels.
+        valid = np.clip(photo_mask/BALANCE_MASK_FLOOR, 0, 1).astype(np.float32)
+        tint = (skin_chroma/chroma).clip(.5, 2)**(dimmed*light_balance*valid[..., None])
+        gain = (1 + (gain**light_balance-1)*valid).astype(np.float32)
         # Report only: left/right of the landmark midline and the broad spread.
         points = photo_lm[[10, 168, 6, 1, 0, 13, 14, 152], :2]*[width, height]
         a, b = np.linalg.lstsq(np.c_[points[:, 1], np.ones(len(points))], points[:, 0], rcond=None)[0]
@@ -868,7 +923,8 @@ def adjust_photo(photo, photo_mask, photo_lm, light_balance=0., tone_match=0., b
         report.update(midline=dict(a=float(a), b=float(b), residual_px=float(residual)),
                       balance_gain_range=[float(gain.min()), float(gain.max())],
                       cheek_ratio_before=ratio(low), shading_p10_p90_before=spread(low))
-        linear *= gain[..., None]
+        tinted = linear*tint
+        linear = (tinted*((linear @ luminance)/np.maximum(tinted @ luminance, 1e-6)*gain)[..., None]).astype(np.float32)
         after = lowpass(linear)
         report.update(cheek_ratio_after=ratio(after), shading_p10_p90_after=spread(after))
     if tone_match:
@@ -1694,7 +1750,8 @@ def run_retexture(source_glb: Path, reference_image: Path, output_glb: Path,
                                                    output_confidence_masks=True, output_category_mask=False)
     with vision.ImageSegmenter.create_from_options(segment_options) as segmenter:
         source_mask, source_skin, source_semantics = semantic_face_mask(segmenter, mp, before['rgb'], source_lm, source_box, feather,
-                                                                        release_features=cover_folds, outward=feather_outward)
+                                                                        release_features=cover_folds, outward=feather_outward,
+                                                                        surface=before['owners'] >= 0)
         photo_mask, _, photo_semantics = semantic_face_mask(segmenter, mp, photo, photo_lm, photo_box, feather,
                                                             outward=feather_outward)
         if skin_recolor:
