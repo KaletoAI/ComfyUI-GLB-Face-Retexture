@@ -28,6 +28,8 @@ MAX_TEXTURE_PIXELS = 8192 * 8192
 # and brow hulls, and how far behind the visible surface a texel may lie and
 # still take the photo (a brow fold's underside, the lid band under it).
 COVER_BAND, COVER_DEPTH = .15, .05
+# The same for the underside of the nose, whose nostril rims lie deeper.
+NOSE_BAND, NOSE_DEPTH = .06, .15
 # A non-skin blob of the source render that touches the eyes or brows and stays
 # within this many eye spans of them is mesh paint (a painted brow block, a lash
 # flap), not hair: it does not veto the projection. A fringe reaches farther.
@@ -47,6 +49,9 @@ CONTOUR_INSET = .12
 MIN_SOURCE_SKIN = .5
 # Light balance: relative dimming at which a highlight takes the full skin colour.
 HIGHLIGHT_DIMMING = .2
+# Light balance: eyes, brows, lips and nostrils plus this margin (eye spans) are
+# no shading; counted as such they brighten the skin around them into pale halos.
+BALANCE_FEATURE_MARGIN = .06
 # Light balance reaches full strength at this projection weight.
 BALANCE_MASK_FLOOR = .05
 # Coverage mask bytes: written by the projection, face area not written, elsewhere.
@@ -67,6 +72,8 @@ FEATURES = {
                        300, 293, 334, 296, 336, 285, 295, 282, 283, 276),
     'lips': (61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269, 267, 0, 37, 39, 40, 185),
 }
+# Nostril rims and the base of the nose.
+NOSE_BASE = (98, 97, 2, 326, 327, 19, 64, 294, 48, 278)
 _DTYPES = {5120: 'i1', 5121: 'u1', 5122: '<i2', 5123: '<u2', 5125: '<u4', 5126: '<f4'}
 _WIDTHS = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4}
 
@@ -623,15 +630,15 @@ def semantic_skin(segmenter, mp, pixels):
     return skin.astype(np.float32).clip(0, 1), hair.astype(np.float32).clip(0, 1)
 
 
-def feature_band_distance(landmarks, shape):
-    """Distance (eye spans) of every pixel to the eye+brow hulls of these landmarks."""
+def feature_band_distance(landmarks, shape, groups=(FEATURES['left_eye_brow'], FEATURES['right_eye_brow'])):
+    """Distance (eye spans) of every pixel to the hulls of these landmark groups (default: eyes+brows)."""
     height, width = shape[:2]
     points = landmarks[:, :2]*[width, height]
     span = float(np.linalg.norm(points[263]-points[33]))
     features = Image.new('L', (width, height))
     draw = ImageDraw.Draw(features)
-    for key in ('left_eye_brow', 'right_eye_brow'):
-        draw.polygon(_hull(points[list(FEATURES[key])]), fill=255)
+    for ids in groups:
+        draw.polygon(_hull(points[list(ids)]), fill=255)
     return distance_transform_edt(np.asarray(features) == 0)/max(span, 1e-9), span
 
 
@@ -869,9 +876,11 @@ def adjust_photo(photo, photo_mask, photo_lm, light_balance=0., tone_match=0., b
         region = photo_mask > .5
         if not region.any():
             raise FaceTextureError('Light balance requires usable photo skin pixels')
-        span = np.linalg.norm((photo_lm[263, :2]-photo_lm[33, :2])*[width, height])
+        features, span = feature_band_distance(photo_lm, photo.shape, (*FEATURES.values(), NOSE_BASE))
+        if (region & (features > BALANCE_FEATURE_MARGIN)).any():
+            region = region & (features > BALANCE_FEATURE_MARGIN)
         # Work at <=256 px; normalised convolution excludes background, hair,
-        # eyes and brows from the estimate.
+        # eyes, brows, lips and nostrils from the estimate.
         scale = min(1., 256/max(height, width))
         weights = zoom(region.astype(np.float32), scale, order=1)
         sigma = max(.5, .25*span*scale)
@@ -1019,7 +1028,7 @@ def cover_triangles(source, rendered, source_mask, band, window):
     px, py = centre[rows, 0], centre[rows, 1]
     result = np.zeros(len(triangles), dtype=bool)
     result[rows] = (band[py, px] & (source_mask[py, px] > .05) & (owners[py, px] >= 0)
-                    & (rendered['depth'][py, px]-depth[rows] <= window))
+                    & (rendered['depth'][py, px]-depth[rows] <= np.broadcast_to(window, owners.shape)[py, px]))
     return result
 
 
@@ -1139,7 +1148,7 @@ def render_seam_delta_e(rgb, inside, source_skin, owners, distance, span, feathe
 
 # Seam blend geometry in eye spans of the render: low-pass sigma, band end beyond
 # the feather, and the feature margin (gain one, then full band weight).
-SEAM_SIGMA, SEAM_BAND, SEAM_FEATURE_MARGIN = .1, .25, (.03, .15)
+SEAM_SIGMA, SEAM_BAND = .1, .6
 # Largest per-channel gain, and the smoothing of the carried step along the edge.
 SEAM_MAX_GAIN, SEAM_CARRY_SIGMA = 2., .25
 
@@ -1154,8 +1163,9 @@ def seam_field(surface_rgb, owners, source_mask, source_skin, photo, photo_mask,
     mask (no hair, background or another surface), the inside one only valid
     photo skin outside eyes, brows and lips. Each band pixel takes the step of
     its nearest edge pixel (lightly smoothed). The gain is full across the
-    feather and fades to one at feather + SEAM_BAND eye spans; it is one near
-    eyes, brows and lips. Where the outside is not skin (e.g. a hairline) the
+    feather and fades to one at feather + SEAM_BAND eye spans. It is as smooth as
+    broad light, so it runs through eyes, brows and lips as well: sparing them
+    left the skin around them in the photo's own colour, a bright halo. Where the outside is not skin (e.g. a hairline) the
     step is zero. The gain is applied only to projected texels, so it cannot
     bleed into other UV islands or empty texture.
     """
@@ -1171,8 +1181,6 @@ def seam_field(surface_rgb, owners, source_mask, source_skin, photo, photo_mask,
     inside = _render_mask(source_mask, photo_mask, affine, owners)
     distance, span = feature_distance(photo_lm, photo_mask.shape, affine, surface_rgb.shape)
     features = distance == 0
-    low_margin, high_margin = SEAM_FEATURE_MARGIN
-    protection = _smoothstep((distance-low_margin)/(high_margin-low_margin))
     sigma = max(1., SEAM_SIGMA*span)
     outside_weight = surface*np.asarray(source_skin, dtype=np.float64)*(1-inside)
     inside_weight = inside*~features
@@ -1199,12 +1207,12 @@ def seam_field(surface_rgb, owners, source_mask, source_skin, photo, photo_mask,
     carried = np.stack([gaussian_filter(carried[..., c], carry, mode='constant') for c in range(3)], axis=-1)
     carried /= np.maximum(mass, 1e-12)[..., None]
     band = 1-_smoothstep((edge_distance-feather_px)/(SEAM_BAND*span))
-    weight = band*protection*projected
+    weight = band*projected
     field = (carried*weight[..., None]).astype(np.float32)
     report = {'method': 'two-band seam blend in render space; low frequencies matched to outside mesh skin',
               'sigma_eye_fraction': SEAM_SIGMA, 'carry_sigma_eye_fraction': SEAM_CARRY_SIGMA,
               'max_gain': SEAM_MAX_GAIN, 'band_eye_fraction_beyond_feather': SEAM_BAND,
-              'feature_margin_eye_fraction': list(SEAM_FEATURE_MARGIN), 'render_eye_span_pixels': span,
+              'render_eye_span_pixels': span,
               'edge_pixels': int(edge.sum()),
               'edge_mean_abs_log_gain': float(np.abs(field[edge]).mean()),
               'max_abs_log_gain': float(np.abs(field).max())}
@@ -1226,6 +1234,7 @@ def paint_atlas(source, selected, rendered, source_mask, photo, photo_mask, affi
     original = source['atlas']
     height, width = atlas.shape[:2]
     view = rendered['view']
+    owner_shape = rendered['owners'].shape
     depth_tolerance = max(float(np.ptp(view['depth']))*1e-5, 1e-8)
     faces = np.flatnonzero(selected)
     ids = source['triangles'][faces]
@@ -1264,7 +1273,7 @@ def paint_atlas(source, selected, rendered, source_mask, photo, photo_mask, affi
             score = amount
             keep = visible & (amount > 1e-5)
         else:
-            hidden = ~visible & (owner >= 0) & cover['band'][py, px] & (sample_depth-z <= cover['window'])
+            hidden = ~visible & (owner >= 0) & cover['band'][py, px] & (sample_depth-z <= np.broadcast_to(cover['window'], owner_shape)[py, px])
             score = amount + 2*visible
             keep = (visible | hidden) & (amount > 1e-5)
         keys = points[keep, 1]*width + points[keep, 0]
@@ -1778,10 +1787,12 @@ def run_retexture(source_glb: Path, reference_image: Path, output_glb: Path,
     window = COVER_DEPTH*render_span*(view['bounds'][2]-view['bounds'][0])/render_resolution
     cover, cover_report = None, {'enabled': False}
     if cover_folds:
-        cover = {'band': band_distance < COVER_BAND, 'window': window}
-        folds = cover_triangles(source, before, source_mask, cover['band'], window) & ~selected
+        nose = feature_band_distance(source_lm, before['rgb'].shape, (NOSE_BASE,))[0] < NOSE_BAND
+        cover = {'band': (band_distance < COVER_BAND) | nose, 'window': np.where(nose, window*NOSE_DEPTH/COVER_DEPTH, window)}
+        folds = cover_triangles(source, before, source_mask, cover['band'], cover['window']) & ~selected
         selected = selected | folds
         cover_report = {'enabled': True, 'band_eye_fraction': COVER_BAND, 'depth_eye_fraction': COVER_DEPTH,
+                        'nose_band_eye_fraction': NOSE_BAND, 'nose_depth_eye_fraction': NOSE_DEPTH,
                         'fold_triangles_added': int(folds.sum())}
     seam, seam_report = None, {'enabled': False}
     if seam_blend:
